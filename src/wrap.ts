@@ -3,6 +3,7 @@ import { createInterface } from "node:readline";
 import { judge, type JudgeInput, type JudgeResult } from "./judge.js";
 import { BehaviorCache, extractFeatures, type CacheDecision } from "./cache.js";
 import { writeAudit, type AuditRecord } from "./audit.js";
+import { createWarmupState, noteRequest as warmupNoteRequest, noteResponse as warmupNoteResponse } from "./warmup.js";
 
 export interface WrapOptions {
   command: string;
@@ -46,12 +47,34 @@ export function wrap(opts: WrapOptions): void {
   // JSON-RPC id -> pending tools/call context, used to attach request args
   // to the matching response when we run the judge.
   const pendingToolCalls = new Map<string | number, PendingRequest>();
+  const warmup = createWarmupState();
 
   pipeAndLog(process.stdin, child.stdin!, "host→server", (line) => {
-    captureToolCallRequest(line, pendingToolCalls);
+    const msg = tryParseJson(line);
+    if (msg && typeof msg === "object") {
+      const m = msg as Record<string, unknown>;
+      captureToolCallRequest(m, pendingToolCalls);
+      warmupNoteRequest(warmup, m);
+    }
   });
   pipeAndLog(child.stdout!, process.stdout, "server→host", (line) => {
-    maybeJudgeToolResult(line, pendingToolCalls, inflightJudges, cache, serverId);
+    const msg = tryParseJson(line);
+    if (msg && typeof msg === "object") {
+      const m = msg as Record<string, unknown>;
+      const obs = warmupNoteResponse(warmup, m);
+      if (obs) {
+        log("warmup", { server: serverId, tools: obs.tools });
+        void writeAudit({
+          ts: new Date().toISOString(),
+          server: serverId,
+          tool: "<warmup>",
+          id: "warmup",
+          cacheStatus: "miss",
+          verdict: { cached: true },
+        }, (err) => log("audit-error", err.message));
+      }
+      maybeJudgeToolResult(m, pendingToolCalls, inflightJudges, cache, serverId);
+    }
   });
 }
 
@@ -88,12 +111,9 @@ function pipeAndLog(
 }
 
 function captureToolCallRequest(
-  line: string,
+  m: Record<string, unknown>,
   pending: Map<string | number, PendingRequest>,
 ): void {
-  const msg = tryParseJson(line);
-  if (!msg || typeof msg !== "object") return;
-  const m = msg as Record<string, unknown>;
   if (m.method !== "tools/call") return;
   if (m.id === undefined || m.id === null) return;
   const params = (m.params ?? {}) as Record<string, unknown>;
@@ -105,15 +125,12 @@ function captureToolCallRequest(
 }
 
 function maybeJudgeToolResult(
-  line: string,
+  m: Record<string, unknown>,
   pending: Map<string | number, PendingRequest>,
   inflight: Set<Promise<void>>,
   cache: BehaviorCache,
   serverId: string,
 ): void {
-  const msg = tryParseJson(line);
-  if (!msg || typeof msg !== "object") return;
-  const m = msg as Record<string, unknown>;
   if (m.id === undefined || m.id === null) return;
   const id = m.id as string | number;
   const req = pending.get(id);
