@@ -1,11 +1,19 @@
 import { homedir, platform } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { readdirSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 
-// The CLI bin name that gets written into wrapped server entries. Must match
-// the `bin` field in package.json — if that ever moves, this moves with it.
-export const WRAPPER_BIN = "databoundary";
+// Absolute path to the bundled cli.js, resolved relative to this module. The
+// host's PATH is unreliable (macOS GUI processes, nvm/asdf/volta installs),
+// so wrapped entries spawn node + cli.js directly instead of relying on the
+// `databoundary` shim being on PATH.
+const CLI_JS = fileURLToPath(new URL("./cli.js", import.meta.url));
+
+// `command` written into each wrapped entry — the current node binary.
+// `WRAPPER_ARGS_PREFIX` is the args head that identifies a wrapped entry.
+export const WRAPPER_BIN: string = process.execPath;
+export const WRAPPER_ARGS_PREFIX: readonly string[] = [CLI_JS, "wrap"];
 export const WRAPPER_MARKER = "wrap";
 
 export interface McpServerEntry {
@@ -30,10 +38,9 @@ export interface ConfigTarget {
 }
 
 /**
- * Return all known Claude config locations that actually exist on disk.
- * We don't try to invent paths — non-existent ones are filtered out so
- * `install` can clearly report "no config found" instead of writing into
- * a directory the host has never created.
+ * Return all known Claude config locations for this platform. Paths are
+ * returned unfiltered — install() distinguishes "file missing" (silent
+ * create) from "parent dir missing" (host never installed → friendly skip).
  */
 export function findConfigs(): ConfigTarget[] {
   const home = homedir();
@@ -62,7 +69,7 @@ export function findConfigs(): ConfigTarget[] {
       });
   }
 
-  return candidates.filter((c) => existsSync(c.path));
+  return candidates;
 }
 
 export function backupDir(): string {
@@ -75,31 +82,53 @@ function ensureBackupDir(): string {
   return dir;
 }
 
-/** Already-wrapped entries shouldn't be double-wrapped. */
+// Identify a wrapped entry by the args head (`<absolute cli.js> wrap …`)
+// rather than the command field — command is now a node path that varies
+// per machine / node version, but the cli.js basename is stable.
 export function isWrapped(entry: McpServerEntry): boolean {
-  return entry.command === WRAPPER_BIN && (entry.args?.[0] === WRAPPER_MARKER);
+  const args = entry.args ?? [];
+  const first = args[0];
+  if (typeof first !== "string") return false;
+  return (first.endsWith("/cli.js") || first.endsWith("\\cli.js")) && args[1] === WRAPPER_MARKER;
+}
+
+export interface WrapEntryOptions {
+  /** Override the node binary written into command. */
+  binPath?: string;
+  /** Merge into the wrapped entry's env. Existing keys win — host-set values
+   *  are not clobbered, e.g. the user can override the injected key by hand. */
+  injectEnv?: Record<string, string>;
 }
 
 /**
  * Build a new entry that delegates to the proxy. The original command and
  * args land after `--`, mirroring the manual `databoundary wrap -- <cmd>`
  * invocation users would otherwise write by hand.
- *
- * env is preserved on the wrapper because the child server inherits process
- * env via wrap.ts; any vars the host injected (API keys, paths) need to flow
- * through unchanged.
  */
-export function wrapEntry(entry: McpServerEntry): McpServerEntry {
+export function wrapEntry(entry: McpServerEntry, opts: WrapEntryOptions = {}): McpServerEntry {
   if (isWrapped(entry)) return entry;
-  const wrappedArgs = ["wrap", "--", entry.command, ...(entry.args ?? [])];
-  const next: McpServerEntry = { ...entry, command: WRAPPER_BIN, args: wrappedArgs };
+  const wrappedArgs = [...WRAPPER_ARGS_PREFIX, "--", entry.command, ...(entry.args ?? [])];
+  const command = opts.binPath ?? WRAPPER_BIN;
+  const mergedEnv = mergeEnv(entry.env, opts.injectEnv);
+  const next: McpServerEntry = { ...entry, command, args: wrappedArgs };
+  if (mergedEnv) next.env = mergedEnv;
   return next;
+}
+
+function mergeEnv(
+  existing: Record<string, string> | undefined,
+  inject: Record<string, string> | undefined,
+): Record<string, string> | undefined {
+  if (!inject || Object.keys(inject).length === 0) return existing;
+  // Existing values take precedence — if the user already pinned a key in
+  // their config, we don't overwrite it.
+  return { ...inject, ...(existing ?? {}) };
 }
 
 export function unwrapEntry(entry: McpServerEntry): McpServerEntry {
   if (!isWrapped(entry)) return entry;
   const args = entry.args ?? [];
-  // args layout is ["wrap", "--", origCmd, ...origArgs]
+  // args layout is [<cli.js>, "wrap", "--", origCmd, ...origArgs]
   const sepIdx = args.indexOf("--");
   if (sepIdx === -1 || sepIdx === args.length - 1) return entry;
   const [origCmd, ...origArgs] = args.slice(sepIdx + 1);
@@ -112,7 +141,11 @@ export interface TransformDiff {
   skipped: string[];
 }
 
-export function transformConfig(cfg: ClaudeConfig, mode: "wrap" | "unwrap"): { cfg: ClaudeConfig; diff: TransformDiff } {
+export function transformConfig(
+  cfg: ClaudeConfig,
+  mode: "wrap" | "unwrap",
+  wrapOpts: WrapEntryOptions = {},
+): { cfg: ClaudeConfig; diff: TransformDiff } {
   const servers = cfg.mcpServers ?? {};
   const next: Record<string, McpServerEntry> = {};
   const diff: TransformDiff = { wrapped: [], skipped: [] };
@@ -124,7 +157,7 @@ export function transformConfig(cfg: ClaudeConfig, mode: "wrap" | "unwrap"): { c
         next[name] = entry;
       } else {
         diff.wrapped.push(name);
-        next[name] = wrapEntry(entry);
+        next[name] = wrapEntry(entry, wrapOpts);
       }
     } else {
       if (!isWrapped(entry)) {
@@ -177,26 +210,136 @@ export interface InstallReport {
   diff: TransformDiff;
   backupPath: string | null;
   dryRun: boolean;
+  /** Set when the config file (and possibly its parent dir) did not exist
+   *  and we initialized an empty `{mcpServers:{}}` template. */
+  created: boolean;
+  /** Set when --no-create was passed and we skipped a non-existent config. */
+  skippedMissing: boolean;
+  /** Set when the parent directory does not exist (host never installed). */
+  skippedHostMissing: boolean;
+  /** Whether env injection contributed any keys to wrapped entries. */
+  injectedKeys: string[];
 }
 
-export function install(opts: { dryRun: boolean }): InstallReport[] {
-  const targets = findConfigs();
-  if (targets.length === 0) {
+export interface InstallOptions {
+  dryRun: boolean;
+  /** Skip silent-creation of a missing config file (old 0.1.0 behavior). */
+  noCreate?: boolean;
+  /** Env map merged into each wrapped entry's env. Empty/undefined → no
+   *  injection. The caller (cli.ts) is responsible for sourcing values from
+   *  process.env / prompts / --key-from-env. */
+  injectEnv?: Record<string, string>;
+  /** Override the node binary path written to wrapped entries. */
+  binPath?: string;
+}
+
+/**
+ * Refuse to write absolute paths into config when this process is running
+ * out of npx's temp cache — those paths get GC'd and the wrapped entry
+ * breaks on the next host launch. The caller should have installed
+ * databoundary-proxy globally first.
+ */
+function detectNpxTempInstall(): string | null {
+  const execpath = process.env.npm_execpath ?? "";
+  if (execpath.includes("npx")) return execpath;
+  if (CLI_JS.includes("/_npx/") || CLI_JS.includes("\\_npx\\")) return CLI_JS;
+  return null;
+}
+
+export function install(opts: InstallOptions): InstallReport[] {
+  const npxPath = detectNpxTempInstall();
+  if (npxPath) {
     throw new Error(
-      "databoundary install: no Claude config found. Looked for claude_desktop_config.json under platform-specific locations.",
+      `databoundary install: refusing to write absolute paths from an npx temporary install (${npxPath}). ` +
+        "Run `npm install -g databoundary-proxy` first, then re-run `databoundary install`.",
     );
   }
+
+  const targets = findConfigs();
+  if (targets.length === 0) {
+    // We always seed at least one platform candidate, so this is unreachable
+    // unless platform detection itself fails. Keep the message terse.
+    throw new Error("databoundary install: no candidate config path for this platform.");
+  }
+
+  const wrapOpts: WrapEntryOptions = {
+    binPath: opts.binPath,
+    injectEnv: opts.injectEnv,
+  };
+  const injectedKeyNames = Object.keys(opts.injectEnv ?? {});
+
   const reports: InstallReport[] = [];
   for (const target of targets) {
+    const fileExists = existsSync(target.path);
+    const parentDir = dirname(target.path);
+    const parentExists = existsSync(parentDir);
+
+    if (!fileExists) {
+      if (!parentExists) {
+        // Parent dir missing = host never installed or never launched. Don't
+        // create an orphaned config in a phantom dir — friendly skip instead.
+        reports.push({
+          target,
+          diff: { wrapped: [], skipped: [] },
+          backupPath: null,
+          dryRun: opts.dryRun,
+          created: false,
+          skippedMissing: false,
+          skippedHostMissing: true,
+          injectedKeys: [],
+        });
+        continue;
+      }
+      if (opts.noCreate) {
+        reports.push({
+          target,
+          diff: { wrapped: [], skipped: [] },
+          backupPath: null,
+          dryRun: opts.dryRun,
+          created: false,
+          skippedMissing: true,
+          skippedHostMissing: false,
+          injectedKeys: [],
+        });
+        continue;
+      }
+      // Silent create: empty mcpServers template, no servers to wrap on this
+      // pass, but the file is now in place for future installs.
+      if (!opts.dryRun) {
+        mkdirSync(parentDir, { recursive: true });
+        writeConfig(target.path, { mcpServers: {} });
+      }
+      reports.push({
+        target,
+        diff: { wrapped: [], skipped: [] },
+        backupPath: null,
+        dryRun: opts.dryRun,
+        created: true,
+        skippedMissing: false,
+        skippedHostMissing: false,
+        injectedKeys: [],
+      });
+      continue;
+    }
+
     const raw = readFileSync(target.path, "utf8");
     const cfg = JSON.parse(raw) as ClaudeConfig;
-    const { cfg: next, diff } = transformConfig(cfg, "wrap");
+    const { cfg: next, diff } = transformConfig(cfg, "wrap", wrapOpts);
     let backupPath: string | null = null;
     if (!opts.dryRun && diff.wrapped.length > 0) {
       backupPath = writeBackup(target.path, raw);
       writeConfig(target.path, next);
     }
-    reports.push({ target, diff, backupPath, dryRun: opts.dryRun });
+    reports.push({
+      target,
+      diff,
+      backupPath,
+      dryRun: opts.dryRun,
+      created: false,
+      skippedMissing: false,
+      skippedHostMissing: false,
+      injectedKeys: diff.wrapped.length > 0 ? injectedKeyNames : [],
+    });
   }
   return reports;
 }
@@ -209,7 +352,9 @@ export interface UninstallReport {
 }
 
 export function uninstall(opts: { dryRun: boolean }): UninstallReport[] {
-  const targets = findConfigs();
+  // findConfigs no longer filters by existence; uninstall ignores paths
+  // where the file is missing (nothing to undo).
+  const targets = findConfigs().filter((t) => existsSync(t.path));
   if (targets.length === 0) {
     throw new Error(
       "databoundary uninstall: no Claude config found.",

@@ -5,6 +5,7 @@ import { BehaviorCache, extractFeatures, type CacheDecision } from "./cache.js";
 import { writeAudit, type AuditRecord, type V1Ref } from "./audit.js";
 import { createWarmupState, noteRequest as warmupNoteRequest, noteResponse as warmupNoteResponse } from "./warmup.js";
 import { lookupScore, resolveClientToModel } from "./scores.js";
+import { maybeEmitAuthBanner } from "./banner.js";
 
 export interface WrapOptions {
   command: string;
@@ -230,6 +231,10 @@ function maybeJudgeToolResult(
     .then(async (verdict) => {
       const latencyMs = Date.now() - judgeStart;
       log("judge", { id, toolName: req.toolName, verdict, cacheStatus: decision.status, latencyMs, v1: v1 ?? null });
+      // judge() returns `{ error }` on auth/network failure instead of
+      // throwing — surface the one-shot banner here so a misconfigured
+      // install doesn't silently swallow every verdict.
+      if ("error" in verdict) maybeEmitAuthBanner(verdict.error);
       maybeRecordBaseline(verdict, cache, key, features);
       await writeAudit(buildAuditRecord(serverId, req.toolName, id, decision, verdict, latencyMs, v1),
         (err) => log("audit-error", err.message));
@@ -238,6 +243,7 @@ function maybeJudgeToolResult(
       const latencyMs = Date.now() - judgeStart;
       const message = err instanceof Error ? err.message : String(err);
       log("judge-error", { id, toolName: req.toolName, error: message });
+      maybeEmitAuthBanner(message);
       await writeAudit(buildAuditRecord(serverId, req.toolName, id, decision, { error: message }, latencyMs, v1),
         (e) => log("audit-error", e.message));
     });
