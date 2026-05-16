@@ -37,6 +37,13 @@ function main(argv: string[]): void {
     process.exit(2);
   }
 
+  if (!process.env.ANTHROPIC_API_KEY) {
+    process.stderr.write(
+      "databoundary wrap: ANTHROPIC_API_KEY is not set; judge cannot run\n",
+    );
+    process.exit(2);
+  }
+
   wrap({ command, args });
 }
 

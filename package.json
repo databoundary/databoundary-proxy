@@ -25,6 +25,9 @@
     "type": "git",
     "url": "https://github.com/databoundary/databoundary-proxy.git"
   },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^0.96.0"
+  },
   "devDependencies": {
     "@types/node": "^22.0.0",
     "typescript": "^5.6.0"
