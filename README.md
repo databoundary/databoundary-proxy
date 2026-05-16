@@ -20,31 +20,65 @@ and async; the response always passes through. See [Limits](#limits).
 
 ---
 
+## Prerequisites
+
+The only hard requirement is an **`ANTHROPIC_API_KEY`** for the judge.
+Set it in your shell *before* running `databoundary install` and the
+installer will pick it up automatically — see below.
+
+```bash
+export ANTHROPIC_API_KEY=sk-ant-...
+```
+
+---
+
 ## 30-second install
 
 ```bash
 # 1. Install
 npm install -g databoundary-proxy
 
-# 2. Point it at your Claude config (auto-detected on macOS / Windows / Linux)
-databoundary install
-
-# 3. Make sure judge can run
+# 2. Make sure your shell has the key so install can pick it up
 export ANTHROPIC_API_KEY=sk-ant-...
+
+# 3. Point it at your Claude config (auto-detected on macOS / Windows / Linux)
+databoundary install
 
 # 4. Restart your host. Every MCP server is now wrapped.
 ```
 
 `databoundary install` finds `claude_desktop_config.json`, backs it up to
 `~/.databoundary/backups/`, and rewrites every `mcpServers.<name>.command`
-into `databoundary wrap -- <original command>`. Run `databoundary uninstall`
-to restore.
+into `databoundary wrap -- <original command>`. It also **writes
+`ANTHROPIC_API_KEY` directly into each wrapped server's `env` block** so the
+judge can run even when your host is a GUI app (Claude Desktop on macOS,
+systemd user services on Linux, etc.) that doesn't inherit your shell env.
 
-To inspect the wrap before applying:
+This "key in config" approach is the **MCP-ecosystem standard**: the
+[official MCP docs](https://modelcontextprotocol.io/docs/develop/connect-local-servers)
+spell out that hosts run servers in an isolated environment with no access
+to your shell, so every server must pass its env explicitly.
+[Smithery](https://smithery.ai) and the official `claude mcp add` work the
+same way. If you'd rather manage the key yourself (1Password `op run --`,
+keychain, etc.), pass `--no-inject-key` and set `ANTHROPIC_API_KEY` however
+you prefer — the audit will start working once the judge can see the key.
+
+Useful flags:
 
 ```bash
-databoundary install --dry-run
+databoundary install --dry-run         # preview the wrap without writing
+databoundary install --no-inject-key   # don't put the key in config
+databoundary install --key-from-env=MY_VAR  # read key from a different var
+databoundary install --no-create       # don't auto-create a missing config
 ```
+
+If `claude_desktop_config.json` doesn't exist yet, `install` silently
+creates an empty `{"mcpServers": {}}` (aligned with Smithery / auth0-mcp /
+mcp-installer). If the parent Claude config *directory* is missing, install
+prints a friendly hint and exits cleanly — that usually means the host
+isn't installed or hasn't been launched yet.
+
+Run `databoundary uninstall` to restore the original config from backup.
 
 ---
 
@@ -117,6 +151,40 @@ This is a **heuristic + audit** tool, not antivirus.
 
 ---
 
+## Troubleshooting
+
+Run `databoundary doctor` first — it checks the three things that
+actually break installs:
+
+```bash
+databoundary doctor
+```
+
+Exit codes: `0` healthy, `1` warnings, `2` hard failure.
+
+| Symptom | Likely cause | Fix |
+|---------|--------------|-----|
+| Audit log full of `{"error":"ANTHROPIC_API_KEY is not set"}` | Host can't see the key | `databoundary doctor` → if shell has the key, rerun `databoundary install` to inject it into config |
+| Host log says `command not found: node` / `databoundary` | nvm/asdf node path baked into config no longer exists | Rerun `databoundary install` from your current node version |
+| `databoundary install` says config dir not found | Claude Desktop never launched | Open Claude Desktop once, then rerun install |
+| First time a wrapped server runs after install, you see a `[databoundary]` banner on stderr about auth | Judge can't authenticate | The banner only prints once per session — fix the key and restart your host |
+| Banner / doctor both clean but no audit entries | Server hasn't been called yet, or `$DATABOUNDARY_AUDIT_LOG` is overridden | `tail -f ~/.databoundary/audit.log` and trigger a tool call |
+
+---
+
+## Security note
+
+`databoundary install` writes your `ANTHROPIC_API_KEY` **in plaintext**
+into `claude_desktop_config.json`. This is the MCP ecosystem default, but
+it's worth being explicit about the trade-off:
+
+- **Lock down the file.** On macOS / Linux: `chmod 600 ~/Library/Application\ Support/Claude/claude_desktop_config.json` (adjust path per OS).
+- **Never commit your Claude config to git.** It contains keys for every wrapped server, not just this one.
+- **Supply-chain attacks targeting `~/.claude.json` / `~/.cursor/mcp.json` have been observed in the wild** (2025). Treat the file like an `.env`.
+- **If plaintext-in-config is unacceptable for your threat model**, pass `--no-inject-key` and source the key from your secret manager (`op run -- claude`, `keyring` wrapper, etc.) — the proxy doesn't care where the env var comes from, only that the judge subprocess can see it.
+
+---
+
 ## Repo layout
 
 | Path | Purpose |
@@ -126,6 +194,8 @@ This is a **heuristic + audit** tool, not antivirus.
 | `src/cache.ts` | baseline-behavior cache |
 | `src/audit.ts` | JSONL audit log writer |
 | `src/install.ts` | host config detection + wrap/unwrap |
+| `src/doctor.ts` | `databoundary doctor` self-check (env / CLI / config / audit) |
+| `src/banner.ts` | one-shot stderr warning when judge first fails auth |
 | `src/scores.ts` | bundled DataBoundary v1 score lookup |
 | `src/scores.json` | snapshot of v1 layer-0 scores (rebundled per release) |
 | `bench/REPORT.md` | judge precision / FP-rate report |
