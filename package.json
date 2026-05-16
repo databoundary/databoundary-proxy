@@ -12,7 +12,7 @@
     "LICENSE"
   ],
   "scripts": {
-    "build": "tsc",
+    "build": "tsc && cp src/scores.json dist/scores.json",
     "dev": "tsc --watch",
     "start": "node dist/cli.js",
     "clean": "rm -rf dist"
