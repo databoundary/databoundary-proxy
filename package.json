@@ -1,7 +1,7 @@
 {
   "name": "databoundary-proxy",
-  "version": "0.0.1",
-  "description": "Stdio middleman that wraps an MCP server with a real-time safety boundary (TICKET_009 stage 0: passthrough only).",
+  "version": "0.1.0",
+  "description": "MCP stdio safety proxy — runtime prompt-injection audit via Claude Haiku, ships the DataBoundary v1 score table offline.",
   "type": "module",
   "bin": {
     "databoundary": "./dist/cli.js"
