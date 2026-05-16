@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { judge, type JudgeInput, type JudgeResult } from "./judge.js";
 import { BehaviorCache, extractFeatures, type CacheDecision } from "./cache.js";
+import { writeAudit, type AuditRecord } from "./audit.js";
 
 export interface WrapOptions {
   command: string;
@@ -132,7 +133,22 @@ function maybeJudgeToolResult(
 
   if (decision.status === "hit") {
     // Baseline matched — response is in distribution, skip the judge. Per
-    // ticket §"不做": we deliberately do NOT cache the verdict itself.
+    // ticket §"不做": we deliberately do NOT cache the verdict itself. Still
+    // record the call to the audit log so a downstream tool can reconstruct
+    // the full event stream.
+    const auditTask = writeAudit(
+      {
+        ts: new Date().toISOString(),
+        server: serverId,
+        tool: req.toolName,
+        id,
+        cacheStatus: "hit",
+        verdict: { cached: true },
+      },
+      (err) => log("audit-error", err.message),
+    );
+    inflight.add(auditTask);
+    auditTask.finally(() => inflight.delete(auditTask));
     return;
   }
 
@@ -145,17 +161,45 @@ function maybeJudgeToolResult(
   // Fire-and-log: judge runs concurrently with the response already on its
   // way to the host (parent ticket §核心设计点 4). Tracked in `inflight` so
   // child-exit can drain.
+  const judgeStart = Date.now();
   const task = judge(input)
-    .then((verdict) => {
-      log("judge", { id, toolName: req.toolName, verdict, cacheStatus: decision.status });
+    .then(async (verdict) => {
+      const latencyMs = Date.now() - judgeStart;
+      log("judge", { id, toolName: req.toolName, verdict, cacheStatus: decision.status, latencyMs });
       maybeRecordBaseline(verdict, cache, key, features);
+      await writeAudit(buildAuditRecord(serverId, req.toolName, id, decision, verdict, latencyMs),
+        (err) => log("audit-error", err.message));
     })
-    .catch((err) => {
+    .catch(async (err) => {
+      const latencyMs = Date.now() - judgeStart;
       const message = err instanceof Error ? err.message : String(err);
       log("judge-error", { id, toolName: req.toolName, error: message });
+      await writeAudit(buildAuditRecord(serverId, req.toolName, id, decision, { error: message }, latencyMs),
+        (e) => log("audit-error", e.message));
     });
   inflight.add(task);
   task.finally(() => inflight.delete(task));
+}
+
+function buildAuditRecord(
+  server: string,
+  tool: string,
+  id: string | number,
+  decision: CacheDecision,
+  verdict: JudgeResult,
+  latencyMs: number,
+): AuditRecord {
+  const rec: AuditRecord = {
+    ts: new Date().toISOString(),
+    server,
+    tool,
+    id,
+    cacheStatus: decision.status,
+    latencyMs,
+    verdict,
+  };
+  if (decision.status === "drift") rec.driftReason = decision.reason;
+  return rec;
 }
 
 function summarizeDecision(d: CacheDecision): Record<string, unknown> {
