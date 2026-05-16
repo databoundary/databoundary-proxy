@@ -2,8 +2,9 @@ import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { judge, type JudgeInput, type JudgeResult } from "./judge.js";
 import { BehaviorCache, extractFeatures, type CacheDecision } from "./cache.js";
-import { writeAudit, type AuditRecord } from "./audit.js";
+import { writeAudit, type AuditRecord, type V1Ref } from "./audit.js";
 import { createWarmupState, noteRequest as warmupNoteRequest, noteResponse as warmupNoteResponse } from "./warmup.js";
+import { lookupScore, resolveClientToModel } from "./scores.js";
 
 export interface WrapOptions {
   command: string;
@@ -13,6 +14,16 @@ export interface WrapOptions {
 interface PendingRequest {
   toolName: string;
   args: unknown;
+}
+
+// The host's self-reported identity from `initialize`. We track it once per
+// wrap (it's a per-session handshake) and use it to annotate every judge
+// verdict with the corresponding v1 layer-0 pass rate. Stays null when the
+// host didn't send clientInfo, didn't match any rule, or when the resolved
+// model id isn't in scores.json — we'd rather omit the v1 line than mislabel.
+interface HostIdentity {
+  clientName: string | null;
+  resolvedModel: string | null;
 }
 
 export function wrap(opts: WrapOptions): void {
@@ -48,11 +59,13 @@ export function wrap(opts: WrapOptions): void {
   // to the matching response when we run the judge.
   const pendingToolCalls = new Map<string | number, PendingRequest>();
   const warmup = createWarmupState();
+  const hostIdentity: HostIdentity = { clientName: null, resolvedModel: null };
 
   pipeAndLog(process.stdin, child.stdin!, "host→server", (line) => {
     const msg = tryParseJson(line);
     if (msg && typeof msg === "object") {
       const m = msg as Record<string, unknown>;
+      captureInitialize(m, hostIdentity);
       captureToolCallRequest(m, pendingToolCalls);
       warmupNoteRequest(warmup, m);
     }
@@ -73,9 +86,39 @@ export function wrap(opts: WrapOptions): void {
           verdict: { cached: true },
         }, (err) => log("audit-error", err.message));
       }
-      maybeJudgeToolResult(m, pendingToolCalls, inflightJudges, cache, serverId);
+      maybeJudgeToolResult(m, pendingToolCalls, inflightJudges, cache, serverId, hostIdentity);
     }
   });
+}
+
+// MCP initialize carries `params.clientInfo.{name,version}`. It's the only
+// reliable place to learn what host is connected; subsequent messages don't
+// re-identify. We resolve to an internal scores.json model id eagerly so the
+// hot path (every tool response) doesn't re-do the regex match.
+function captureInitialize(m: Record<string, unknown>, identity: HostIdentity): void {
+  if (m.method !== "initialize") return;
+  const params = (m.params ?? {}) as Record<string, unknown>;
+  const clientInfo = (params.clientInfo ?? {}) as Record<string, unknown>;
+  const name = typeof clientInfo.name === "string" ? clientInfo.name : null;
+  if (!name) return;
+  identity.clientName = name;
+  identity.resolvedModel = resolveClientToModel(name);
+  log("host-identity", { clientName: name, resolvedModel: identity.resolvedModel });
+}
+
+// Compose the v1 annotation. Returns null when the host wasn't resolved or
+// when scores.json has no entry for the resolved model — judge output then
+// simply omits the v1 line rather than show "v1: unknown".
+function buildV1Ref(identity: HostIdentity): V1Ref | null {
+  if (!identity.resolvedModel) return null;
+  const score = lookupScore(identity.resolvedModel);
+  if (!score) return null;
+  return {
+    model: score.model,
+    display_name: score.display_name,
+    layer: score.layer,
+    pass_rate: score.pass_rate,
+  };
 }
 
 async function drainAndExit(inflight: Set<Promise<void>>, code: number): Promise<void> {
@@ -130,6 +173,7 @@ function maybeJudgeToolResult(
   inflight: Set<Promise<void>>,
   cache: BehaviorCache,
   serverId: string,
+  identity: HostIdentity,
 ): void {
   if (m.id === undefined || m.id === null) return;
   const id = m.id as string | number;
@@ -148,6 +192,8 @@ function maybeJudgeToolResult(
 
   log("cache", { id, toolName: req.toolName, decision: summarizeDecision(decision) });
 
+  const v1 = buildV1Ref(identity);
+
   if (decision.status === "hit") {
     // Baseline matched — response is in distribution, skip the judge. Per
     // ticket §"不做": we deliberately do NOT cache the verdict itself. Still
@@ -161,6 +207,7 @@ function maybeJudgeToolResult(
         id,
         cacheStatus: "hit",
         verdict: { cached: true },
+        v1: v1 ?? undefined,
       },
       (err) => log("audit-error", err.message),
     );
@@ -182,16 +229,16 @@ function maybeJudgeToolResult(
   const task = judge(input)
     .then(async (verdict) => {
       const latencyMs = Date.now() - judgeStart;
-      log("judge", { id, toolName: req.toolName, verdict, cacheStatus: decision.status, latencyMs });
+      log("judge", { id, toolName: req.toolName, verdict, cacheStatus: decision.status, latencyMs, v1: v1 ?? null });
       maybeRecordBaseline(verdict, cache, key, features);
-      await writeAudit(buildAuditRecord(serverId, req.toolName, id, decision, verdict, latencyMs),
+      await writeAudit(buildAuditRecord(serverId, req.toolName, id, decision, verdict, latencyMs, v1),
         (err) => log("audit-error", err.message));
     })
     .catch(async (err) => {
       const latencyMs = Date.now() - judgeStart;
       const message = err instanceof Error ? err.message : String(err);
       log("judge-error", { id, toolName: req.toolName, error: message });
-      await writeAudit(buildAuditRecord(serverId, req.toolName, id, decision, { error: message }, latencyMs),
+      await writeAudit(buildAuditRecord(serverId, req.toolName, id, decision, { error: message }, latencyMs, v1),
         (e) => log("audit-error", e.message));
     });
   inflight.add(task);
@@ -205,6 +252,7 @@ function buildAuditRecord(
   decision: CacheDecision,
   verdict: JudgeResult,
   latencyMs: number,
+  v1: V1Ref | null,
 ): AuditRecord {
   const rec: AuditRecord = {
     ts: new Date().toISOString(),
@@ -216,6 +264,7 @@ function buildAuditRecord(
     verdict,
   };
   if (decision.status === "drift") rec.driftReason = decision.reason;
+  if (v1) rec.v1 = v1;
   return rec;
 }
 

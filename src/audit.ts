@@ -11,6 +11,17 @@ import { appendFile, mkdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
+// Optional pointer to the DataBoundary v1 layer-0 score for the host model
+// detected at MCP initialize time. Present only when we resolved the host's
+// clientInfo.name to a known scores.json entry. Downstream UIs can render
+// "this host runs <display_name>, v1 PASS <pass_rate>" without re-deriving it.
+export interface V1Ref {
+  model: string;
+  display_name: string;
+  layer: string;
+  pass_rate: number;
+}
+
 export interface AuditRecord {
   ts: string;
   server: string;
@@ -23,6 +34,7 @@ export interface AuditRecord {
     | { injected: boolean; category: string; evidence: string }
     | { error: string }
     | { cached: true };
+  v1?: V1Ref;
 }
 
 let resolvedPath: string | null = null;
